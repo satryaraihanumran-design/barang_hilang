@@ -29,7 +29,7 @@ class _FoundItemScreenState extends State<FoundItemScreen> {
   void _submit() {
     if (!_formKey.currentState!.validate()) return;
 
-    AppStore.instance.reportFound(
+    (AppStore.instance as dynamic).reportFound(
       widget.item,
       foundLocation: _locController.text.trim(),
       note: _noteController.text.trim(),

@@ -1,9 +1,11 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import 'edit_rejected_screen.dart';
 import 'search_screen.dart';
 
 import 'claim_item_screen.dart';
-import 'found_item_screen.dart';
 import 'item_photo.dart';
 
 class DetailReportScreen extends StatelessWidget {
@@ -16,14 +18,37 @@ class DetailReportScreen extends StatelessWidget {
     return openWhatsApp(
       context,
       phone: item.contactPhone,
-      message: item.isLost
-          ? 'Halo, saya menemukan barang yang kamu laporkan hilang: '
-              '"${item.title}" (hilang di ${item.location}) pada aplikasi '
-              'Lost & Found BSI.'
-          : 'Halo, saya ingin bertanya terkait laporan barang '
-              '"${item.title}" di lokasi ${item.location} pada aplikasi '
-              'Lost & Found BSI.',
+      message:
+          'Halo, saya ingin bertanya terkait laporan barang "${item.title}" '
+          'di lokasi ${item.location} pada aplikasi Lost & Found BSI.',
     );
+  }
+
+  // Buka aplikasi SMS ke pelapor (atau ke Pos Satpam jika pelapor tidak
+  // mengisi nomor). Pesan sudah terisi, pengguna tinggal menekan Kirim.
+  Future<void> _openSms(BuildContext context) async {
+    final number = normalizePhone(item.contactPhone ?? kAdminPhone);
+    final body = Uri.encodeComponent(
+      'Halo, saya ingin bertanya terkait laporan barang "${item.title}" '
+      'di lokasi ${item.location} (Lost & Found BSI).',
+    );
+    // Android memakai ?body=, iOS memakai &body=
+    final sep = defaultTargetPlatform == TargetPlatform.iOS ? '&' : '?';
+    final uri = Uri.parse('sms:+$number${sep}body=$body');
+
+    var ok = false;
+    try {
+      ok = await launchUrl(uri);
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok && context.mounted) {
+      showSnack(
+        context,
+        'Aplikasi SMS tidak bisa dibuka di perangkat ini',
+        color: Colors.redAccent,
+      );
+    }
   }
 
   Future<void> _markResolved(BuildContext context, AppStore store) async {
@@ -173,6 +198,61 @@ class DetailReportScreen extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 16),
+
+                  // BANNER: laporan ditolak admin (terlihat oleh pelapor/admin)
+                  if (item.isRejected) ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF2F2),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xFFFECACA)),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Icon(
+                            Icons.block_rounded,
+                            size: 18,
+                            color: Color(0xFFB91C1C),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              (item.rejectReason ?? '').isEmpty
+                                  ? 'Laporan ini ditolak admin dan tidak '
+                                      'tampil di katalog.'
+                                  : 'Laporan ditolak admin dan tidak tampil '
+                                      'di katalog.\nAlasan: ${item.rejectReason}',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                height: 1.5,
+                                color: Color(0xFFB91C1C),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (item.ownerNim == AppStore.instance.user.nim) ...[
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          onPressed: () => Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => EditRejectedScreen(item: item),
+                            ),
+                          ),
+                          icon: const Icon(Icons.edit_rounded, size: 18),
+                          label: const Text('Perbaiki Laporan'),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 16),
+                  ],
 
                   // LOKASI, TANGGAL, PELAPOR
                   Container(
@@ -360,53 +440,10 @@ class DetailReportScreen extends StatelessWidget {
     // Laporan orang lain
     final claimStatus = store.claimStatusFor(item.id);
     final alreadyClaimed = claimStatus != null;
-    final foundSent = store.hasReportedFound(item.id);
     return [
-      // HILANG: pelapor adalah pemilik, jadi orang lain bukan "mengklaim",
-      // melainkan memberi kabar bahwa mereka menemukan barangnya.
-      if (isHilang) ...[
-        SizedBox(
-          width: double.infinity,
-          height: 52,
-          child: ElevatedButton.icon(
-            onPressed: foundSent
-                ? null
-                : () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => FoundItemScreen(item: item),
-                      ),
-                    ),
-            icon: Icon(
-              foundSent
-                  ? Icons.check_circle_rounded
-                  : Icons.travel_explore_rounded,
-              color: Colors.white,
-            ),
-            label: Text(
-              foundSent
-                  ? 'Kabar Sudah Dikirim ke Pemilik'
-                  : 'Saya Menemukan Barang Ini',
-              style: const TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.bold,
-                color: Colors.white,
-              ),
-            ),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF1D4ED8),
-              disabledBackgroundColor: const Color(0xFF94A3B8),
-              elevation: 0,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(16),
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-      ],
-      // DITEMUKAN: pemilik barang mengklaim dengan bukti kepemilikan.
-      if (!isHilang && (!item.isResolved || alreadyClaimed)) ...[
+      // Tombol klaim tampil di semua laporan milik orang lain
+      // (disembunyikan hanya jika laporan sudah selesai).
+      if (!item.isResolved || alreadyClaimed) ...[
         SizedBox(
           width: double.infinity,
           height: 52,
@@ -476,6 +513,27 @@ class DetailReportScreen extends StatelessWidget {
               borderRadius: BorderRadius.circular(16),
             ),
             elevation: 0,
+          ),
+        ),
+      ),
+      const SizedBox(height: 12),
+      // TOMBOL HUBUNGI VIA SMS
+      SizedBox(
+        width: double.infinity,
+        height: 52,
+        child: OutlinedButton.icon(
+          onPressed: () => _openSms(context),
+          icon: const Icon(Icons.sms_rounded),
+          label: const Text(
+            'Hubungi Pelapor via SMS',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+          ),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: const Color(0xFF1D4ED8),
+            side: const BorderSide(color: Color(0xFF1D4ED8), width: 1.4),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+            ),
           ),
         ),
       ),

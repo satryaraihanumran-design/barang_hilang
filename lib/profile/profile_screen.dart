@@ -719,8 +719,10 @@ class _ProfileScreenState extends State<ProfileScreen>
             ),
             const SizedBox(width: 8),
             _statusChip(
-              isSelesai ? 'Selesai' : 'Proses',
-              isSelesai ? _AppColors.success : _AppColors.gold,
+              item.isRejected ? 'Ditolak' : (isSelesai ? 'Selesai' : 'Proses'),
+              item.isRejected
+                  ? Colors.red
+                  : (isSelesai ? _AppColors.success : _AppColors.gold),
             ),
             PopupMenuButton<String>(
               padding: EdgeInsets.zero,

@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'detail_serc/search_screen.dart';
-import 'ui/login_screen.dart';
+import 'ui/splash_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,7 +28,7 @@ class MyApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1D4ED8)),
         useMaterial3: true,
       ),
-      home: const LoginScreen(),
+      home: const SplashScreen(), // animasi CampusFind dulu, lalu ke Login
     );
   }
 }

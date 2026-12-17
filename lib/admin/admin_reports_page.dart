@@ -24,7 +24,7 @@ class _AdminReportsPageState extends State<AdminReportsPage> {
   String _filter = 'Semua';
   _Sort _sort = _Sort.newest;
 
-  static const _filters = ['Semua', 'Hilang', 'Ditemukan', 'Selesai'];
+  static const _filters = ['Semua', 'Hilang', 'Ditemukan', 'Selesai', 'Ditolak'];
 
   @override
   void dispose() {
@@ -33,9 +33,11 @@ class _AdminReportsPageState extends State<AdminReportsPage> {
   }
 
   bool _matchesFilter(ItemModel i, String f) => switch (f) {
-        'Hilang' => !i.isResolved && i.status == 'Hilang',
-        'Ditemukan' => !i.isResolved && i.status == 'Ditemukan',
+        'Hilang' => !i.isResolved && !i.isRejected && i.status == 'Hilang',
+        'Ditemukan' =>
+          !i.isResolved && !i.isRejected && i.status == 'Ditemukan',
         'Selesai' => i.isResolved,
+        'Ditolak' => i.isRejected,
         _ => true,
       };
 
@@ -90,19 +92,40 @@ class _AdminReportsPageState extends State<AdminReportsPage> {
     );
   }
 
+  Future<void> _tolak(ItemModel item) async {
+    final reason = await adminReasonDialog(
+      context,
+      title: 'Tolak Laporan?',
+      message: 'Gunakan jika isi laporan tidak jelas. Laporan '
+          '"${item.title}" disembunyikan dari katalog dan pelapor menerima '
+          'alasannya lewat notifikasi.',
+      confirmText: 'Tolak',
+      hint: 'Alasan penolakan (wajib)',
+      required: true,
+    );
+    if (reason == null || !mounted) return;
+    adminRun(
+      context,
+      () => _store.rejectItem(item.id, reason: reason),
+      success: 'Laporan ditolak. Pelapor sudah diberi tahu.',
+    );
+  }
+
   Future<void> _delete(ItemModel item) async {
-    final ok = await confirmDialog(
+    final reason = await adminReasonDialog(
       context,
       title: 'Hapus Laporan?',
       message: 'Laporan "${item.title}" beserta klaimnya akan dihapus '
-          'permanen. Pelapor akan diberi notifikasi.',
+          'permanen. Tulis alasannya, pelapor akan menerimanya lewat '
+          'notifikasi.',
       confirmText: 'Hapus',
-      danger: true,
+      hint: 'Alasan penghapusan (wajib)',
+      required: true,
     );
-    if (!ok || !mounted) return;
+    if (reason == null || !mounted) return;
     adminRun(
       context,
-      () => _store.deleteItem(item.id),
+      () => _store.deleteItem(item.id, reason: reason),
       success: 'Laporan dihapus.',
     );
   }
@@ -299,13 +322,24 @@ class _AdminReportsPageState extends State<AdminReportsPage> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             IconButton(
+                              tooltip:
+                                  i.isRejected ? 'Sudah ditolak' : 'Tolak laporan',
+                              icon: const Icon(Icons.block_rounded),
+                              color: AdminColors.gold,
+                              onPressed: (i.isResolved || i.isRejected)
+                                  ? null
+                                  : () => _tolak(i),
+                            ),
+                            IconButton(
                               tooltip: i.isResolved
                                   ? 'Sudah selesai'
                                   : 'Tandai selesai',
                               icon: const Icon(
                                   Icons.check_circle_outline_rounded),
                               color: AdminColors.green,
-                              onPressed: i.isResolved ? null : () => _resolve(i),
+                              onPressed: (i.isResolved || i.isRejected)
+                                  ? null
+                                  : () => _resolve(i),
                             ),
                             IconButton(
                               tooltip: 'Hapus',
@@ -349,7 +383,17 @@ class _AdminReportsPageState extends State<AdminReportsPage> {
                   ),
                 ),
               const Spacer(),
-              if (!item.isResolved)
+              if (!item.isResolved && !item.isRejected)
+                TextButton.icon(
+                  onPressed: () => _tolak(item),
+                  icon: const Icon(Icons.block_rounded, size: 18),
+                  label: const Text(
+                    'Tolak',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                  ),
+                  style: TextButton.styleFrom(foregroundColor: AdminColors.gold),
+                ),
+              if (!item.isResolved && !item.isRejected)
                 TextButton.icon(
                   onPressed: () => _resolve(item),
                   icon: const Icon(Icons.check_circle_outline_rounded,

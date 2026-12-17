@@ -140,6 +140,8 @@ Future<String?> adminReasonDialog(
   required String title,
   required String message,
   String confirmText = 'Tolak',
+  String hint = 'Alasan penolakan (opsional)',
+  bool required = false,
 }) {
   final controller = TextEditingController();
   final formKey = GlobalKey<FormState>();
@@ -176,7 +178,7 @@ Future<String?> adminReasonDialog(
               maxLines: 3,
               maxLength: 200,
               decoration: InputDecoration(
-                hintText: 'Alasan penolakan (opsional)',
+                hintText: hint,
                 hintStyle: const TextStyle(fontSize: 12.5),
                 filled: true,
                 fillColor: AdminColors.bg,
@@ -185,8 +187,13 @@ Future<String?> adminReasonDialog(
                   borderSide: BorderSide.none,
                 ),
               ),
-              validator: (v) =>
-                  (v ?? '').length > 200 ? 'Maksimal 200 karakter' : null,
+              validator: (v) {
+                if (required && (v ?? '').trim().isEmpty) {
+                  return 'Alasan wajib diisi';
+                }
+                if ((v ?? '').length > 200) return 'Maksimal 200 karakter';
+                return null;
+              },
             ),
           ],
         ),
@@ -244,11 +251,14 @@ Widget adminChip(String text, Color color, {IconData? icon}) => Container(
       ),
     );
 
-Color adminItemColor(ItemModel i) => i.isResolved
-    ? AdminColors.green
-    : (i.status == 'Hilang' ? AdminColors.red : AdminColors.primary);
+Color adminItemColor(ItemModel i) => i.isRejected
+    ? AdminColors.muted
+    : i.isResolved
+        ? AdminColors.green
+        : (i.status == 'Hilang' ? AdminColors.red : AdminColors.primary);
 
-String adminItemLabel(ItemModel i) => i.isResolved ? 'Selesai' : i.status;
+String adminItemLabel(ItemModel i) =>
+    i.isRejected ? 'Ditolak' : (i.isResolved ? 'Selesai' : i.status);
 
 Widget adminItemBadge(ItemModel i) =>
     adminChip(adminItemLabel(i), adminItemColor(i));
@@ -825,6 +835,38 @@ class _AdminItemSheet extends StatelessWidget {
         // LINK GOOGLE DRIVE
         DriveLinkCard(url: item.driveUrl, showWhenEmpty: true),
         const SizedBox(height: 16),
+        if (item.isRejected) ...[
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFEF2F2),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFFECACA)),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.block_rounded,
+                    size: 16, color: AdminColors.red),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    (item.rejectReason ?? '').isEmpty
+                        ? 'Laporan ini ditolak admin.'
+                        : 'Ditolak admin. Alasan: ${item.rejectReason}',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      height: 1.4,
+                      color: Color(0xFFB91C1C),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+        ],
         Text(
           item.title,
           style: const TextStyle(
@@ -866,22 +908,76 @@ class _AdminItemSheet extends StatelessWidget {
         Row(
           children: [
             Expanded(
+              child: item.isRejected
+                  ? AdminActionButton(
+                      label: 'Pulihkan',
+                      icon: Icons.restore_rounded,
+                      color: AdminColors.primary,
+                      onPressed: () async {
+                        final ok = await confirmDialog(
+                          context,
+                          title: 'Pulihkan Laporan?',
+                          message: 'Penolakan dibatalkan dan laporan '
+                              '"${item.title}" tampil kembali di katalog.',
+                          confirmText: 'Pulihkan',
+                        );
+                        if (!ok || !context.mounted) return;
+                        adminRun(
+                          context,
+                          () => store.restoreItem(item.id),
+                          success: 'Laporan dipulihkan.',
+                          successColor: AdminColors.green,
+                        );
+                      },
+                    )
+                  : AdminActionButton(
+                      label: 'Tolak',
+                      icon: Icons.block_rounded,
+                      color: AdminColors.gold,
+                      onPressed: item.isResolved
+                          ? null
+                          : () async {
+                              final reason = await adminReasonDialog(
+                                context,
+                                title: 'Tolak Laporan?',
+                                message: 'Gunakan jika isi laporan tidak '
+                                    'jelas. Laporan disembunyikan dari '
+                                    'katalog dan pelapor menerima alasannya '
+                                    'lewat notifikasi.',
+                                confirmText: 'Tolak',
+                                hint: 'Alasan penolakan (wajib)',
+                                required: true,
+                              );
+                              if (reason == null || !context.mounted) return;
+                              adminRun(
+                                context,
+                                () => store.rejectItem(item.id, reason: reason),
+                                success:
+                                    'Laporan ditolak. Pelapor sudah diberi tahu.',
+                              );
+                            },
+                    ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
               child: AdminActionButton(
                 label: 'Hapus',
                 icon: Icons.delete_outline_rounded,
                 color: AdminColors.red,
                 onPressed: () async {
-                  final ok = await confirmDialog(
+                  final reason = await adminReasonDialog(
                     context,
                     title: 'Hapus Laporan?',
                     message: 'Laporan "${item.title}" beserta klaimnya akan '
-                        'dihapus permanen. Pelapor akan diberi notifikasi.',
+                        'dihapus permanen. Tulis alasannya, pelapor akan '
+                        'menerimanya lewat notifikasi.',
                     confirmText: 'Hapus',
-                    danger: true,
+                    hint: 'Alasan penghapusan (wajib)',
+                    required: true,
                   );
-                  if (!ok || !context.mounted) return;
+                  if (reason == null || !context.mounted) return;
                   final messenger = ScaffoldMessenger.of(context);
-                  final error = store.deleteItem(item.id);
+                  final error = store.deleteItem(item.id, reason: reason);
                   if (error != null) {
                     adminSnack(context, error, color: AdminColors.red);
                     return;
@@ -896,35 +992,36 @@ class _AdminItemSheet extends StatelessWidget {
                 },
               ),
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: AdminActionButton(
-                label: item.isResolved ? 'Sudah Selesai' : 'Tandai Selesai',
-                icon: Icons.check_circle_outline_rounded,
-                color: AdminColors.green,
-                filled: true,
-                onPressed: item.isResolved
-                    ? null
-                    : () async {
-                        final ok = await confirmDialog(
-                          context,
-                          title: 'Tandai Selesai?',
-                          message: 'Laporan "${item.title}" akan ditandai '
-                              'selesai. Klaim yang masih menunggu otomatis '
-                              'ditutup.',
-                          confirmText: 'Selesai',
-                        );
-                        if (!ok || !context.mounted) return;
-                        adminRun(
-                          context,
-                          () => store.resolveItem(item.id),
-                          success: 'Laporan ditandai selesai.',
-                          successColor: AdminColors.green,
-                        );
-                      },
-              ),
-            ),
           ],
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: AdminActionButton(
+            label: item.isResolved ? 'Sudah Selesai' : 'Tandai Selesai',
+            icon: Icons.check_circle_outline_rounded,
+            color: AdminColors.green,
+            filled: true,
+            onPressed: (item.isResolved || item.isRejected)
+                ? null
+                : () async {
+                    final ok = await confirmDialog(
+                      context,
+                      title: 'Tandai Selesai?',
+                      message: 'Laporan "${item.title}" akan ditandai '
+                          'selesai. Klaim yang masih menunggu otomatis '
+                          'ditutup.',
+                      confirmText: 'Selesai',
+                    );
+                    if (!ok || !context.mounted) return;
+                    adminRun(
+                      context,
+                      () => store.resolveItem(item.id),
+                      success: 'Laporan ditandai selesai.',
+                      successColor: AdminColors.green,
+                    );
+                  },
+          ),
         ),
         const SizedBox(height: 8),
         TextButton.icon(

@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'detail_report_screen.dart';
 import '../main_navigation_screen.dart';
 import '../services/auth_service.dart';
+import '../services/laporan_service.dart';
 import '../services/session.dart';
 
 // ============================================================================
@@ -260,6 +261,11 @@ class ItemModel {
   /// true jika barang sudah kembali ke pemilik / kasus selesai.
   bool isResolved;
 
+  /// true jika laporan ditolak admin (isi tidak jelas). Laporan yang ditolak
+  /// disembunyikan dari katalog; pelapor menerima alasannya lewat notifikasi.
+  bool isRejected;
+  String? rejectReason;
+
   ItemModel({
     required this.id,
     required this.title,
@@ -275,6 +281,8 @@ class ItemModel {
     this.driveUrl,
     this.contactPhone,
     this.isResolved = false,
+    this.isRejected = false,
+    this.rejectReason,
   });
 
   bool get hasPhoto =>
@@ -548,6 +556,8 @@ class AppStore extends ChangeNotifier {
           driveUrl: r['link_drive'] as String?,
           contactPhone: r['no_hp'] as String?,
           isResolved: (r['selesai'] as bool?) ?? false,
+          isRejected: (r['ditolak'] as bool?) ?? false,
+          rejectReason: r['alasan_penolakan'] as String?,
         ));
         final path = r['foto_path'] as String?;
         if (path != null) _photoPaths[id] = path;
@@ -853,7 +863,7 @@ class AppStore extends ChangeNotifier {
   // --------------------------------------------------------------------------
   /// Laporan yang masih aktif (belum selesai), terbaru di atas.
   List<ItemModel> get activeItems {
-    final list = _items.where((i) => !i.isResolved).toList()
+    final list = _items.where((i) => !i.isResolved && !i.isRejected).toList()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
     return list;
   }
@@ -867,10 +877,12 @@ class AppStore extends ChangeNotifier {
     return list;
   }
 
-  int get lostCount =>
-      _items.where((i) => !i.isResolved && i.status == 'Hilang').length;
-  int get foundCount =>
-      _items.where((i) => !i.isResolved && i.status == 'Ditemukan').length;
+  int get lostCount => _items
+      .where((i) => !i.isResolved && !i.isRejected && i.status == 'Hilang')
+      .length;
+  int get foundCount => _items
+      .where((i) => !i.isResolved && !i.isRejected && i.status == 'Ditemukan')
+      .length;
   int get activeCount => lostCount + foundCount;
   int get resolvedCount => _items.where((i) => i.isResolved).length;
   int get myResolvedCount => myItems.where((i) => i.isResolved).length;
@@ -895,8 +907,8 @@ class AppStore extends ChangeNotifier {
     if (validateDriveUrl(drive) != null) {
       throw ArgumentError('Link Google Drive tidak valid');
     }
-    if (photo == null) {
-      throw ArgumentError('Sertakan 1 foto barang');
+    if (photo == null && drive == null) {
+      throw ArgumentError('Sertakan 1 foto atau link Google Drive');
     }
 
     final u = user;
@@ -1011,6 +1023,9 @@ class AppStore extends ChangeNotifier {
     if (_isTmp(id)) return _msgTmp;
     if (!_canManage(item)) return 'Kamu tidak punya akses ke laporan ini.';
     if (item.isResolved) return 'Laporan ini sudah ditandai selesai.';
+    if (item.isRejected) {
+      return 'Laporan ini ditolak, jadi tidak bisa ditandai selesai.';
+    }
 
     item.isResolved = true;
     _addNotification(
@@ -1050,8 +1065,155 @@ class AppStore extends ChangeNotifier {
     return null;
   }
 
+  /// Admin menolak laporan yang isinya tidak jelas. Laporan disembunyikan dari
+  /// katalog dan pelapor menerima notifikasi berisi alasannya.
   /// Mengembalikan pesan error, atau null jika berhasil.
-  String? deleteItem(String id) {
+  String? rejectItem(String id, {required String reason}) {
+    if (!user.isAdmin) return 'Hanya admin yang dapat menolak laporan.';
+    final item = itemById(id);
+    if (item == null) return 'Laporan tidak ditemukan (mungkin sudah dihapus).';
+    if (_isTmp(id)) return _msgTmp;
+    final alasan = reason.trim();
+    if (alasan.isEmpty) return 'Alasan penolakan wajib diisi.';
+    if (item.isResolved) {
+      return 'Laporan yang sudah selesai tidak bisa ditolak.';
+    }
+    if (item.isRejected) return 'Laporan ini sudah ditolak.';
+
+    item.isRejected = true;
+    item.rejectReason = alasan;
+    _addNotification(
+      'Laporan ditolak admin',
+      'Laporan "${item.title}" ditolak karena isinya kurang jelas. '
+          'Alasan: $alasan. Buka laporan ini di Profil, lalu tekan '
+          'Perbaiki Laporan.',
+      nim: item.ownerNim,
+    );
+    // Klaim yang masih menunggu ikut ditutup
+    for (final c in _claims) {
+      if (c.item.id == id && c.status == kClaimPending) {
+        c.status = kClaimRejected;
+        c.note = 'Laporan ditolak admin.';
+        _addNotification(
+          'Klaim ditutup',
+          'Laporan "${item.title}" ditolak admin, sehingga klaim kamu ditutup.',
+          nim: c.claimerNim,
+        );
+      }
+    }
+    notifyListeners();
+
+    final dbId = int.parse(id);
+    unawaited(_run('Menolak laporan', () async {
+      await _db
+          .from('laporan')
+          .update({'ditolak': true, 'alasan_penolakan': alasan}).eq('id', dbId);
+      await _db
+          .from('klaim')
+          .update({
+            'status': kClaimRejected,
+            'alasan_tolak': 'Laporan ditolak admin.',
+          })
+          .eq('laporan_id', dbId)
+          .eq('status', kClaimPending);
+    }));
+    return null;
+  }
+
+  /// Pelapor memperbaiki laporannya yang ditolak. Laporan tetap tersembunyi
+  /// sampai admin menekan "Pulihkan".
+  /// Mengembalikan pesan error, atau null jika berhasil.
+  Future<String?> editRejectedItem(
+    String id, {
+    required String title,
+    required String location,
+    required String description,
+    String? phone,
+    String? driveUrl,
+    Uint8List? photoBytes,
+    String? photoName,
+  }) async {
+    final item = itemById(id);
+    if (item == null) return 'Laporan tidak ditemukan.';
+    if (_isTmp(id)) return _msgTmp;
+    if (item.ownerNim != user.nim) return 'Ini bukan laporan kamu.';
+    if (!item.isRejected) return 'Laporan ini tidak sedang ditolak.';
+
+    if (photoBytes != null && photoBytes.length > kMaxPhotoBytes) {
+      return 'Ukuran foto melebihi ${formatFileSize(kMaxPhotoBytes)}.';
+    }
+
+    final oldPath = _photoPaths[id];
+    try {
+      final photo = photoBytes == null
+          ? null
+          : await LaporanService().uploadFoto(photoBytes, photoName ?? '.jpg');
+      final rows = await _db
+          .from('laporan')
+          .update({
+            if (photo != null) 'foto_url': photo['url'],
+            if (photo != null) 'foto_path': photo['path'],
+            'judul': title,
+            'lokasi': location,
+            'deskripsi': description,
+            'no_hp': phone,
+            'link_drive': driveUrl,
+          })
+          .eq('id', int.parse(id))
+          .select('id');
+      if (rows.isEmpty) return 'Perubahan tidak tersimpan di server.';
+      // Foto lama dihapus setelah yang baru tersimpan
+      if (photo != null && oldPath != null) {
+        try {
+          await LaporanService().hapusFoto(oldPath);
+        } catch (_) {}
+      }
+    } catch (e) {
+      return _errText(e);
+    }
+
+    for (final admin in _users.where((u) => u.isAdmin).toList()) {
+      _addNotification(
+        'Laporan diperbaiki',
+        'Laporan "$title" sudah diperbaiki pelapor. Cek lalu pulihkan.',
+        nim: admin.nim,
+      );
+    }
+    await refresh();
+    return null;
+  }
+
+  /// Admin membatalkan penolakan: laporan tampil kembali di katalog.
+  /// Mengembalikan pesan error, atau null jika berhasil.
+  String? restoreItem(String id) {
+    if (!user.isAdmin) return 'Hanya admin yang dapat memulihkan laporan.';
+    final item = itemById(id);
+    if (item == null) return 'Laporan tidak ditemukan (mungkin sudah dihapus).';
+    if (_isTmp(id)) return _msgTmp;
+    if (!item.isRejected) return 'Laporan ini tidak sedang ditolak.';
+
+    item.isRejected = false;
+    item.rejectReason = null;
+    _addNotification(
+      'Laporan dipulihkan',
+      'Laporan "${item.title}" sudah diterima admin dan tampil kembali '
+          'di katalog.',
+      nim: item.ownerNim,
+    );
+    notifyListeners();
+
+    final dbId = int.parse(id);
+    unawaited(_run('Memulihkan laporan', () async {
+      await _db
+          .from('laporan')
+          .update({'ditolak': false, 'alasan_penolakan': null}).eq('id', dbId);
+    }));
+    return null;
+  }
+
+  /// Mengembalikan pesan error, atau null jika berhasil.
+  /// [reason] = alasan penghapusan; dikirim ke pelapor jika admin yang menghapus.
+  String? deleteItem(String id, {String? reason}) {
     final item = itemById(id);
     if (item == null) return 'Laporan tidak ditemukan (mungkin sudah dihapus).';
     if (_isTmp(id)) return _msgTmp;
@@ -1059,10 +1221,12 @@ class AppStore extends ChangeNotifier {
 
     // Admin menghapus laporan milik orang lain -> pelapor diberi tahu
     if (user.isAdmin && item.ownerNim != user.nim) {
+      final alasan = (reason ?? '').trim();
       _addNotification(
         'Laporan dihapus admin',
-        'Laporan "${item.title}" dihapus oleh Satpam/Admin. '
-            'Hubungi Pos Satpam jika ada pertanyaan.',
+        'Laporan "${item.title}" dihapus oleh Satpam/Admin.'
+            '${alasan.isEmpty ? '' : ' Alasan: $alasan.'}'
+            ' Hubungi Pos Satpam jika ada pertanyaan.',
         nim: item.ownerNim,
       );
     }
@@ -1098,7 +1262,10 @@ class AppStore extends ChangeNotifier {
 
     final scored = <MapEntry<ItemModel, int>>[];
     for (final other in _items) {
-      if (other.isResolved || other.id == item.id || other.status != opposite) {
+      if (other.isResolved ||
+          other.isRejected ||
+          other.id == item.id ||
+          other.status != opposite) {
         continue;
       }
       var score = 0;
@@ -1191,43 +1358,6 @@ class AppStore extends ChangeNotifier {
         _toast('Klaim gagal dikirim: ${_errText(e)}');
       }
     }());
-  }
-
-  // --------------------------------------------------------------------------
-  // "SAYA MENEMUKAN BARANG INI" (untuk laporan berstatus Hilang)
-  // Penemu memberi kabar ke pelapor lewat notifikasi. Tidak ada verifikasi
-  // kepemilikan, karena yang butuh kabar justru si pemilik.
-  // --------------------------------------------------------------------------
-  final Set<String> _foundSent = {};
-
-  bool hasReportedFound(String itemId) => _foundSent.contains(itemId);
-
-  void reportFound(
-    ItemModel item, {
-    required String foundLocation,
-    String? note,
-    String? phone,
-  }) {
-    if (_foundSent.contains(item.id)) return;
-    _foundSent.add(item.id);
-
-    final buf = StringBuffer()
-      ..write('${user.name} (NIM ${user.nim}) menemukan "${item.title}". ')
-      ..write('Lokasi: $foundLocation.');
-    if (note != null && note.isNotEmpty) buf.write(' Catatan: $note.');
-    if (phone != null && phone.isNotEmpty) buf.write(' Kontak: $phone.');
-
-    _addNotification(
-      'Barangmu mungkin ditemukan',
-      buf.toString(),
-      nim: item.ownerNim,
-    );
-    _addNotification(
-      'Kabar terkirim',
-      'Pelapor "${item.title}" sudah diberi tahu bahwa kamu menemukannya.',
-      nim: user.nim,
-    );
-    notifyListeners();
   }
 
   // --------------------------------------------------------------------------
@@ -1586,12 +1716,12 @@ class _SearchScreenState extends State<SearchScreen> {
     });
   }
 
-  List<ItemModel> get _filteredItems {
+  // Sudah disaring kategori & kata kunci, belum disaring status
+  // (dipakai juga untuk angka di tab).
+  List<ItemModel> get _matchingItems {
     final query = _searchQuery.toLowerCase().trim();
 
     final list = _store.activeItems.where((item) {
-      final matchesStatus =
-          _selectedStatus == 'Semua' || item.status == _selectedStatus;
       final matchesCategory =
           _selectedCategory == null || item.category == _selectedCategory;
       final matchesSearch = query.isEmpty ||
@@ -1600,12 +1730,19 @@ class _SearchScreenState extends State<SearchScreen> {
           item.location.toLowerCase().contains(query) ||
           item.description.toLowerCase().contains(query);
 
-      return matchesStatus && matchesCategory && matchesSearch;
+      return matchesCategory && matchesSearch;
     }).toList();
 
     // activeItems sudah terbaru -> terlama
     return _newestFirst ? list : list.reversed.toList();
   }
+
+  List<ItemModel> get _filteredItems => _matchingItems
+      .where((i) => _selectedStatus == 'Semua' || i.status == _selectedStatus)
+      .toList();
+
+  int _countStatus(String status) =>
+      _matchingItems.where((i) => i.status == status).length;
 
   void _showFilterSheet() {
     showModalBottomSheet<void>(
@@ -1888,12 +2025,12 @@ class _SearchScreenState extends State<SearchScreen> {
           // STATUS (jumlah dihitung otomatis dari data)
           Row(
             children: [
-              _buildStatusPill('Semua (${_store.activeCount})', 'Semua'),
+              _buildStatusPill('Semua (${_matchingItems.length})', 'Semua'),
               const SizedBox(width: 10),
-              _buildStatusPill('Hilang (${_store.lostCount})', 'Hilang'),
+              _buildStatusPill('Hilang (${_countStatus('Hilang')})', 'Hilang'),
               const SizedBox(width: 10),
               _buildStatusPill(
-                'Ditemukan (${_store.foundCount})',
+                'Ditemukan (${_countStatus('Ditemukan')})',
                 'Ditemukan',
               ),
             ],
